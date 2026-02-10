@@ -1,6 +1,6 @@
 import unittest
 import numpy as np
-from src.math.rnd import RNDModel, malz_vol_smile, mixture_log_normal_cdf
+from src.finance_math.rnd import RNDModel, malz_vol_smile, mixture_log_normal_cdf
 
 class TestRND(unittest.TestCase):
     def test_malz_smile(self):

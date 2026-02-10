@@ -7,7 +7,7 @@ from src.ibkr.mock_client import MockIBClient
 from src.strategy.wheel import WheelStrategy
 from src.ai.agent import Agent, OptionsTradingEnv
 from src.risk.manager import RiskManager
-from src.math.greeks import calculate_greeks
+from src.finance_math.greeks import calculate_greeks
 
 def main():
     parser = argparse.ArgumentParser(description="Wheel Strategy Trading Bot")
@@ -56,19 +56,20 @@ def main():
             for opp in opportunities:
                 print(f"Analyzing opportunity: {opp['symbol']}")
 
-                # Fetch Real Data (or Simulated in Mock)
-                S = 100 # Spot Price (Mock)
+                # Fetch Real Data from the opportunity object which already contains real-time data from IBKR
+                S = opp['underlying_price']
                 K = opp['strike']
                 # Calculate time to expiry in years
-                expiry_date = datetime.datetime.strptime(opp['expiry'], "%Y%m%d")
-                days_to_expiry = (expiry_date - datetime.datetime.now()).days
+                expiry_date = datetime.datetime.strptime(opp['expiry'], "%Y%m%d").date()
+                days_to_expiry = (expiry_date - datetime.datetime.now().date()).days
                 T = max(days_to_expiry / 365.0, 0.001)
-                r = 0.05 # Risk free rate
-                sigma = 0.2 # IV (Mock)
+                r = strategy.risk_free_rate
+                sigma = opp['volatility']
+                right = 'put' if opp['action'] == 'SELL_PUT' else 'call'
 
-                # Calculate Greeks
-                greeks = calculate_greeks('put', S, K, T, r, sigma)
-                print(f"Calculated Greeks: {greeks}")
+                # Calculate Greeks in realtime using the live volatility and spot price
+                greeks = calculate_greeks(right, S, K, T, r, sigma)
+                print(f"Calculated Realtime Greeks for {opp['symbol']} {K}{right[0].upper()}: {greeks}")
 
                 risk_ok, risk_msg = risk_manager.check_risk(greeks)
 

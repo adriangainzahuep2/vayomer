@@ -1,5 +1,6 @@
 import threading
 import time
+import datetime
 import queue
 import numpy as np
 from ibapi.client import EClient
@@ -161,52 +162,72 @@ class IBClient(EWrapper, EClient):
         self._contract_details_events[reqId].wait(timeout=10)
         return self._contract_details_queue.get(reqId, [])
 
-    def get_market_price_sync(self, reqId: int, contract: Contract):
+    def get_market_price_sync(self, reqId: int, contract: Contract, retries=1):
         """
         Synchronous wrapper to get current market price (LAST or CLOSE).
         """
-        self.market_data_events[reqId] = threading.Event()
-        self.reqMarketDataType(3) # Delayed Frozen if necessary, or 1 for live
-        self.reqMktData(reqId, contract, "", False, False, [])
+        for attempt in range(retries + 1):
+            self.market_data_events[reqId] = threading.Event()
+            self.market_data[reqId] = {}
+            self.reqMarketDataType(3) # Delayed Frozen if necessary, or 1 for live
+            self.reqMktData(reqId, contract, "", False, False, [])
 
-        # Wait for meaningful data (Last/Close)
-        got_data = self.market_data_events[reqId].wait(timeout=5)
+            # Wait for meaningful data (Last/Close)
+            got_data = self.market_data_events[reqId].wait(timeout=5)
 
-        ticks = self.market_data.get(reqId, {})
-        price = ticks.get(4) # Last
-        if price is None:
-            price = ticks.get(9) # Close
-        if price is None:
-             # fallback to any available if we timed out but got something else (e.g. Bid/Ask midpoint?)
-             # For now, just return None or first available if desperate
-             if ticks:
-                 price = list(ticks.values())[0]
+            ticks = self.market_data.get(reqId, {})
+            price = ticks.get(4) # Last
+            if price is None:
+                price = ticks.get(9) # Close
 
-        self.cancelMktData(reqId)
-        return price
+            if price is not None:
+                self.cancelMktData(reqId)
+                return price
 
-    def get_option_market_data_sync(self, reqId: int, contract: Contract):
+            # fallback to any available if we timed out but got something else (e.g. Bid/Ask midpoint?)
+            if ticks:
+                price = ticks.get(1) or ticks.get(2) # Bid or Ask
+                if price:
+                    self.cancelMktData(reqId)
+                    return price
+
+            self.cancelMktData(reqId)
+            if attempt < retries:
+                time.sleep(1)
+
+        return None
+
+    def get_option_market_data_sync(self, reqId: int, contract: Contract, retries=1):
         """
         Synchronous wrapper for option market data including IV and Delta.
         """
-        self.market_data_events[reqId] = threading.Event()
-        self.reqMarketDataType(3)
-        self.reqMktData(reqId, contract, "", False, False, [])
+        for attempt in range(retries + 1):
+            self.market_data_events[reqId] = threading.Event()
+            self.market_data[reqId] = {}
+            self.reqMarketDataType(3)
+            self.reqMktData(reqId, contract, "", False, False, [])
 
-        # Wait for data (timeout 5s)
-        self.market_data_events[reqId].wait(timeout=5)
+            # Wait for data (timeout 5s)
+            self.market_data_events[reqId].wait(timeout=5)
 
-        res = self.market_data.get(reqId, {}).get(13) # tickType 13 is MODEL_OPTION
-        if res is None:
-            # Try tickType 10, 11, 12 if 13 is missing (Bid/Ask/Last IV)
-            for tt in [10, 11, 12]:
-                val = self.market_data.get(reqId, {}).get(tt)
-                if val is not None:
-                    res = {'iv': val, 'delta': 0, 'price': 0}
-                    break
+            res = self.market_data.get(reqId, {}).get(13) # tickType 13 is MODEL_OPTION
+            if res is None:
+                # Try tickType 10, 11, 12 if 13 is missing (Bid/Ask/Last IV)
+                for tt in [10, 11, 12]:
+                    val = self.market_data.get(reqId, {}).get(tt)
+                    if val is not None:
+                        res = {'iv': val, 'delta': 0, 'price': 0}
+                        break
 
-        self.cancelMktData(reqId)
-        return res
+            if res is not None:
+                self.cancelMktData(reqId)
+                return res
+
+            self.cancelMktData(reqId)
+            if attempt < retries:
+                time.sleep(1)
+
+        return None
 
     def get_smile_data_sync(self, reqId_base: int, symbol: str, expiry: str, strikes: list, spot_price: float):
         """
@@ -238,29 +259,42 @@ class IBClient(EWrapper, EClient):
         best_put_delta_diff = float('inf')
         best_put_iv = None
 
-        # To avoid fetching all strikes (could be many), we pick a range
-        # roughly +/- 1.5 standard deviations
-        std_dev = spot_price * atm_iv * np.sqrt(7/365) # assuming 7 days max
-        target_range = [spot_price - 2*std_dev, spot_price + 2*std_dev]
-        relevant_strikes = [s for s in strikes if target_range[0] <= s <= target_range[1]]
+        # To avoid fetching all strikes, use BS to estimate which strikes are near 25-delta
+        # d1 = (ln(S/K) + (r + sigma^2/2)t) / (sigma * sqrt(t))
+        # Delta = N(d1) for calls. For 0.25 delta, d1 approx -0.67
+        # ln(S/K) approx -0.67 * sigma * sqrt(t) - (r + sigma^2/2)t
+        # K approx S * exp(0.67 * sigma * sqrt(t) + (r + sigma^2/2)t)
 
-        # In a real scenario, we'd fetch multiple in parallel.
-        # Here we do it sequentially for simplicity in the sync wrapper.
-        for i, s in enumerate(relevant_strikes):
-            # We check both C and P to find 0.25 and -0.25
-            for right in ["C", "P"]:
-                c = create_option_contract(symbol, expiry, s, right)
-                data = self.get_option_market_data_sync(reqId_base + 1 + i*2 + (0 if right=="C" else 1), c)
-                if data and data.get('delta'):
-                    d = data['delta']
-                    if right == "C":
-                        if abs(d - 0.25) < best_call_delta_diff:
-                            best_call_delta_diff = abs(d - 0.25)
-                            best_call_iv = data['iv']
-                    else:
-                        if abs(d - (-0.25)) < best_put_delta_diff:
-                            best_put_delta_diff = abs(d - (-0.25))
-                            best_put_iv = data['iv']
+        t = max(1/365, (datetime.datetime.strptime(expiry, "%Y%m%d").date() - datetime.date.today()).days / 365)
+        r = 0.045
+        sigma = atm_iv
+
+        # Call 25D estimate strike
+        k_call_est = spot_price * np.exp(0.67 * sigma * np.sqrt(t) + (r + sigma**2/2)*t)
+        # Put 25D estimate strike
+        k_put_est = spot_price * np.exp(-0.67 * sigma * np.sqrt(t) + (r + sigma**2/2)*t)
+
+        # Pick 3 closest strikes for each
+        relevant_call_strikes = sorted(strikes, key=lambda x: abs(x - k_call_est))[:3]
+        relevant_put_strikes = sorted(strikes, key=lambda x: abs(x - k_put_est))[:3]
+
+        for i, s in enumerate(relevant_call_strikes):
+            c = create_option_contract(symbol, expiry, s, "C")
+            data = self.get_option_market_data_sync(reqId_base + 1 + i, c)
+            if data and data.get('delta'):
+                d = data['delta']
+                if abs(d - 0.25) < best_call_delta_diff:
+                    best_call_delta_diff = abs(d - 0.25)
+                    best_call_iv = data['iv']
+
+        for i, s in enumerate(relevant_put_strikes):
+            p = create_option_contract(symbol, expiry, s, "P")
+            data = self.get_option_market_data_sync(reqId_base + 10 + i, p)
+            if data and data.get('delta'):
+                d = data['delta']
+                if abs(d - (-0.25)) < best_put_delta_diff:
+                    best_put_delta_diff = abs(d - (-0.25))
+                    best_put_iv = data['iv']
 
         if best_call_iv and best_put_iv:
             rr_25 = best_call_iv - best_put_iv

@@ -1,6 +1,6 @@
 import numpy as np
 from scipy.stats import norm
-from src.math.black_scholes import d1, d2
+from src.finance_math.black_scholes import d1, d2
 
 def calculate_greeks(option_type, S, K, T, r, sigma):
     """

@@ -1,7 +1,7 @@
 import numpy as np
 from scipy.stats import norm
 from scipy.optimize import minimize
-from src.math.black_scholes import black_scholes_price
+from src.finance_math.black_scholes import black_scholes_price
 
 def malz_vol_smile(delta, atm_vol, rr_25, str_25):
     """
@@ -94,6 +94,7 @@ class RNDModel:
         self.spot = spot
         self.T = T
         self.r = r
+        self.atm_iv = atm_vol
         self.params = fit_mixture_model(spot, T, r, atm_vol, rr_25, str_25)
 
     def calculate_risk_of_reversal(self, strike, option_type='put'):

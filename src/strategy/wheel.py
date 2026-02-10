@@ -1,9 +1,9 @@
 from src.ibkr.contract import create_stock_contract, create_option_contract
 from src.ibkr.client import IBClient
-from src.math.volatility import calculate_historical_volatility
-from src.math.greeks import calculate_greeks
-from src.math.black_scholes import black_scholes_price
-from src.math.rnd import RNDModel
+from src.finance_math.volatility import calculate_historical_volatility
+from src.finance_math.greeks import calculate_greeks
+from src.finance_math.black_scholes import black_scholes_price
+from src.finance_math.rnd import RNDModel
 from src.risk.dynamic_agent import DynamicRiskAgent
 from ibapi.order import Order
 import datetime
@@ -166,6 +166,10 @@ class WheelStrategy:
 
             time_to_expiry_years = dte / 365.0
 
+            # Use Implied Volatility if RND model is available, else fallback to historical
+            rnd_model = rnd_models.get(expiry_str) if rnd_models else None
+            effective_vol = rnd_model.atm_iv if (rnd_model and hasattr(rnd_model, 'atm_iv')) else volatility
+
             for strike in strikes:
                 # For Covered Calls, we want OTM (Strike > Price)
                 if strike < underlying_price:
@@ -177,11 +181,10 @@ class WheelStrategy:
                 t_eff = max(time_to_expiry_years, 1/365.0/24.0)
 
                 # Risk of Reversal for Call: Probability stock is ABOVE strike
-                rnd_model = rnd_models.get(expiry_str) if rnd_models else None
                 if rnd_model:
                     risk_of_reversal = rnd_model.calculate_risk_of_reversal(strike, 'call')
                 else:
-                    greeks = calculate_greeks('call', underlying_price, strike, t_eff, self.risk_free_rate, volatility)
+                    greeks = calculate_greeks('call', underlying_price, strike, t_eff, self.risk_free_rate, effective_vol)
                     risk_of_reversal = abs(greeks['delta'])
 
                 # Target Risk of Reversal for Calls
@@ -189,7 +192,7 @@ class WheelStrategy:
                 threshold = dynamic_params.get(expiry_str, {}).get('risk_threshold', 0.30) if dynamic_params else 0.30
 
                 if 0.15 <= risk_of_reversal <= threshold:
-                    premium = black_scholes_price('call', underlying_price, strike, t_eff, self.risk_free_rate, volatility)
+                    premium = black_scholes_price('call', underlying_price, strike, t_eff, self.risk_free_rate, effective_vol)
                     score = premium
                     if score > best_score:
                         best_score = score
@@ -201,7 +204,7 @@ class WheelStrategy:
                             "dte": dte,
                             "risk_of_reversal": risk_of_reversal,
                             "premium": premium,
-                            "volatility": volatility,
+                            "volatility": effective_vol,
                             "underlying_price": underlying_price,
                             "allocation": dynamic_params.get(expiry_str, {}).get('allocation', self.target_allocation) if dynamic_params else self.target_allocation
                         }
@@ -227,6 +230,10 @@ class WheelStrategy:
 
             time_to_expiry_years = dte / 365.0
 
+            # Use Implied Volatility if RND model is available, else fallback to historical
+            rnd_model = rnd_models.get(expiry_str) if rnd_models else None
+            effective_vol = rnd_model.atm_iv if (rnd_model and hasattr(rnd_model, 'atm_iv')) else volatility
+
             for strike in strikes:
                 # Filter strikes far from money to save compute
                 if strike > underlying_price: # We want OTM puts usually (Strike < Price), or slightly ITM?
@@ -242,12 +249,11 @@ class WheelStrategy:
                 t_eff = max(time_to_expiry_years, 1/365.0/24.0)
 
                 # 1. Calculate Risk of Reversal (Probability of Assignment)
-                rnd_model = rnd_models.get(expiry_str) if rnd_models else None
                 if rnd_model:
                     risk_of_reversal = rnd_model.calculate_risk_of_reversal(strike, 'put')
                 else:
                     # Fallback to Delta as proxy if RND model failed or wasn't provided
-                    greeks = calculate_greeks('put', underlying_price, strike, t_eff, self.risk_free_rate, volatility)
+                    greeks = calculate_greeks('put', underlying_price, strike, t_eff, self.risk_free_rate, effective_vol)
                     risk_of_reversal = abs(greeks['delta'])
 
                 # Target Risk of Reversal for Puts
@@ -255,7 +261,7 @@ class WheelStrategy:
                 threshold = dynamic_params.get(expiry_str, {}).get('risk_threshold', 0.40) if dynamic_params else 0.40
 
                 if 0.15 <= risk_of_reversal <= threshold:
-                    premium = black_scholes_price('put', underlying_price, strike, t_eff, self.risk_free_rate, volatility)
+                    premium = black_scholes_price('put', underlying_price, strike, t_eff, self.risk_free_rate, effective_vol)
 
                     # Score: Premium.
                     score = premium
@@ -270,7 +276,7 @@ class WheelStrategy:
                             "dte": dte,
                             "risk_of_reversal": risk_of_reversal,
                             "premium": premium,
-                            "volatility": volatility,
+                            "volatility": effective_vol,
                             "underlying_price": underlying_price,
                             "allocation": dynamic_params.get(expiry_str, {}).get('allocation', self.target_allocation) if dynamic_params else self.target_allocation
                         }
